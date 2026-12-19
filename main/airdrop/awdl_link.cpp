@@ -1,5 +1,6 @@
 #include "awdl_link.hpp"
 
+#include <cstdio>
 #include <cstring>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
@@ -136,9 +137,24 @@ esp_err_t awdl_link::init_wifi()
 void awdl_link::wifi_80211_tx_done_cb(const esp_80211_tx_info_t *tx_info)
 {
     auto *self = instance();
-    if (!self->tx_cb_logged && tx_info) {
+    if (!tx_info) {
+        return;
+    }
+    if (!self->tx_cb_logged) {
         self->tx_cb_logged = true;
         ESP_LOGI(TAG, "802.11 TX done cb: status=%d rate=%d len=%u",
+                 static_cast<int>(tx_info->tx_status),
+                 static_cast<int>(tx_info->rate),
+                 static_cast<unsigned>(tx_info->data_len));
+    }
+    // Log unicast data TX status (first 10) to verify whether Mac hardware-ACKs our frames
+    static uint32_t uc_cb_cnt = 0;
+    if (tx_info->data && (tx_info->data[0] & 0x0C) == 0x08 && (tx_info->data[4] & 0x01) == 0 && uc_cb_cnt < 10) {
+        ++uc_cb_cnt;
+        ESP_LOGI(TAG, "Unicast TX #%u to %02x:%02x:%02x:%02x:%02x:%02x: status=%d rate=%d len=%u",
+                 static_cast<unsigned>(uc_cb_cnt),
+                 tx_info->data[4], tx_info->data[5], tx_info->data[6],
+                 tx_info->data[7], tx_info->data[8], tx_info->data[9],
                  static_cast<int>(tx_info->tx_status),
                  static_cast<int>(tx_info->rate),
                  static_cast<unsigned>(tx_info->data_len));
@@ -251,6 +267,8 @@ void awdl_link::handle_action_frame(const uint8_t *frame, size_t len, int rssi)
 
     size_t pos = 16;
     size_t body_len = len - 24 - 4;
+    char tlv_summary[128] = {};
+    size_t sum_pos = 0;
     while (pos + 3 <= body_len) {
         uint8_t tlv_type = body[pos];
         uint16_t tlv_len = get_le16(body + pos + 1);
@@ -260,26 +278,60 @@ void awdl_link::handle_action_frame(const uint8_t *frame, size_t len, int rssi)
         }
         const uint8_t *val = body + pos;
 
+        if (!peer_tlvs_logged && sum_pos + 12 < sizeof(tlv_summary)) {
+            sum_pos += static_cast<size_t>(std::snprintf(
+                tlv_summary + sum_pos, sizeof(tlv_summary) - sum_pos,
+                "%02x(%u) ", tlv_type, static_cast<unsigned>(tlv_len)));
+        }
+
         if (tlv_type == 0x04 && tlv_len >= 31) {
             peer_tx_down_counter = get_le16(val + 1);
             aw_seq = get_le16(val + 29);
+            if (tlv_len <= sizeof(peer_sync_tlv)) {
+                std::memcpy(peer_sync_tlv, val, tlv_len);
+                peer_sync_tlv_len = tlv_len;
+            }
+        } else if (tlv_type == 0x12 && tlv_len >= 38 && !peer_tlvs_logged) {
+            ESP_LOGI(TAG, "Peer ChanSeq (enc=%u, step=%u): %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u",
+                     val[1], val[3],
+                     val[6], val[8], val[10], val[12], val[14], val[16], val[18], val[20],
+                     val[22], val[24], val[26], val[28], val[30], val[32], val[34], val[36]);
+        } else if (tlv_type == 0x07 && tlv_len >= 8 && !peer_tlvs_logged) {
+            ESP_LOGI(TAG, "Peer HT(07, len=%u): %02x %02x %02x %02x %02x %02x %02x %02x %02x",
+                     static_cast<unsigned>(tlv_len),
+                     val[0], val[1], val[2], val[3], val[4], val[5], val[6], val[7],
+                     tlv_len > 8 ? val[8] : 0);
+        } else if (tlv_type == 0x0C && tlv_len >= 14 && !peer_tlvs_logged) {
+            ESP_LOGI(TAG, "Peer DataPath(0c, len=%u): flags=0x%04x cc=%.2s social=0x%04x",
+                     static_cast<unsigned>(tlv_len),
+                     get_le16(val + 0), reinterpret_cast<const char *>(val + 2), get_le16(val + 5));
+        } else if (tlv_type == 0x15 && tlv_len >= 2 && !peer_tlvs_logged) {
+            ESP_LOGI(TAG, "Peer Version(15): ver=0x%02x devclass=0x%02x", val[0], val[1]);
         } else if (tlv_type == 0x05 && tlv_len >= 19) {
             uint32_t peer_top_metric = get_le32(val + 11);
-            if (peer_top_metric >= master_metric || !peer_locked.load()) {
+            bool master_stale = (now_us - last_master_us) > 2000000;
+            if (peer_top_metric >= master_metric || !peer_locked.load() || master_stale) {
                 std::memcpy(master_mac, val + 5, 6);
                 std::memcpy(sync_mac, sa, 6);
                 master_metric = peer_top_metric;
                 master_distance = static_cast<uint8_t>(val[3] + 1);
+                last_master_us = now_us;
             }
-        } else if (tlv_type == 0x17 && tlv_len >= 32) {
-            // Election Parameters v2
+        } else if ((tlv_type == 0x17 || tlv_type == 0x18) && tlv_len >= 32) {
+            // Election Parameters v2 (0x18 on modern macOS/iOS, 0x17 legacy)
             uint32_t peer_top_metric = get_le32(val + 20);
-            if (peer_top_metric >= master_metric || !peer_locked.load()) {
+            bool master_stale = (now_us - last_master_us) > 2000000;
+            if (peer_top_metric >= master_metric || !peer_locked.load() || master_stale) {
                 std::memcpy(master_mac, val + 0, 6);
                 std::memcpy(sync_mac, sa, 6);
                 master_counter = get_le32(val + 12);
                 master_distance = static_cast<uint8_t>(get_le32(val + 16) + 1);
                 master_metric = peer_top_metric;
+                last_master_us = now_us;
+            }
+            if (tlv_type == 0x18 && tlv_len <= sizeof(peer_elec2_tlv)) {
+                std::memcpy(peer_elec2_tlv, val, tlv_len);
+                peer_elec2_tlv_len = tlv_len;
             }
         }
         pos += tlv_len;
@@ -287,6 +339,31 @@ void awdl_link::handle_action_frame(const uint8_t *frame, size_t len, int rssi)
 
     // Trigger immediate PSF reply while the Apple peer is awake in this AW!
     reply_psf_pending.store(true, std::memory_order_release);
+
+    if (!peer_tlvs_logged) {
+        peer_tlvs_logged = true;
+        ESP_LOGI(TAG, "Peer %02x:%02x:%02x:%02x:%02x:%02x TLVs: %s",
+                 sa[0], sa[1], sa[2], sa[3], sa[4], sa[5], tlv_summary);
+    }
+
+    // Log each distinct peer MAC seen (up to 4)
+    bool known_peer = false;
+    for (size_t i = 0; i < seen_peer_cnt; ++i) {
+        if (std::memcmp(seen_peers[i], sa, 6) == 0) {
+            known_peer = true;
+            break;
+        }
+    }
+    if (!known_peer && seen_peer_cnt < 4) {
+        std::memcpy(seen_peers[seen_peer_cnt++], sa, 6);
+        ESP_LOGI(TAG, "Saw AWDL peer #%u: %02x:%02x:%02x:%02x:%02x:%02x (subtype=%u, rssi=%d, master=%02x:%02x:%02x:%02x:%02x:%02x, aw_seq=%u)",
+                 static_cast<unsigned>(seen_peer_cnt),
+                 sa[0], sa[1], sa[2], sa[3], sa[4], sa[5],
+                 subtype, rssi,
+                 master_mac[0], master_mac[1], master_mac[2],
+                 master_mac[3], master_mac[4], master_mac[5],
+                 static_cast<unsigned>(aw_seq));
+    }
 
     if (!peer_locked.exchange(true)) {
         ESP_LOGI(TAG, "LOCKED AWDL ch %u! Peer %02x:%02x:%02x:%02x:%02x:%02x (subtype=%u, rssi=%d, master=%02x:%02x:%02x:%02x:%02x:%02x)",
@@ -308,6 +385,9 @@ void awdl_link::handle_data_frame(const uint8_t *frame, size_t len)
     size_t hdr_len = 24;
     if ((fc0 & 0xFC) == 0x88) {
         hdr_len = 26;
+        if ((fc1 & 0x80) != 0) {
+            hdr_len += 4; // +HTC / Order bit present on 802.11n/ac/ax QoS Data
+        }
     } else if ((fc0 & 0xFC) != 0x08) {
         return;
     }
@@ -324,6 +404,13 @@ void awdl_link::handle_data_frame(const uint8_t *frame, size_t len)
     }
     const uint8_t *llc = frame + hdr_len;
     if (std::memcmp(llc, AWDL_LLC_SNAP, sizeof(AWDL_LLC_SNAP)) != 0) {
+        if (drop_log_cnt < 8) {
+            ++drop_log_cnt;
+            ESP_LOGW(TAG, "Drop AWDL Data (bad LLC): from=%02x:%02x:%02x:%02x:%02x:%02x fc=%02x:%02x hdr=%u len=%u bytes=%02x %02x %02x %02x %02x %02x %02x %02x",
+                     sa[0], sa[1], sa[2], sa[3], sa[4], sa[5],
+                     fc0, fc1, static_cast<unsigned>(hdr_len), static_cast<unsigned>(len),
+                     llc[0], llc[1], llc[2], llc[3], llc[4], llc[5], llc[6], llc[7]);
+        }
         return;
     }
 
@@ -350,9 +437,18 @@ void awdl_link::handle_data_frame(const uint8_t *frame, size_t len)
         heap_caps_free(pkt);
     } else {
         uint32_t cnt = rx_data_count.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (cnt <= 5 || (cnt % 50) == 0) {
-            ESP_LOGI(TAG, "RX AWDL Data #%u (ethertype=0x%02x%02x, len=%u)",
-                     static_cast<unsigned>(cnt), pkt->data[12], pkt->data[13], static_cast<unsigned>(payload_len));
+        uint8_t next_hdr = (payload_len >= 40 && awdl_hdr[6] == 0x86 && awdl_hdr[7] == 0xDD) ? payload[6] : 0;
+        bool log_uc = (!is_multicast && (uc_rx_log_cnt < 15 || next_hdr == 58));
+        if (log_uc) {
+            ++uc_rx_log_cnt;
+        }
+        if (cnt <= 5 || (cnt % 50) == 0 || log_uc) {
+            ESP_LOGI(TAG, "RX AWDL Data #%u (from=%02x:%02x:%02x:%02x:%02x:%02x, %s, nh=%u, len=%u, hdr=%02x %02x %02x %02x %02x %02x)",
+                     static_cast<unsigned>(cnt),
+                     sa[0], sa[1], sa[2], sa[3], sa[4], sa[5],
+                     is_multicast ? "mc" : "uc",
+                     static_cast<unsigned>(next_hdr), static_cast<unsigned>(payload_len),
+                     awdl_hdr[0], awdl_hdr[1], awdl_hdr[2], awdl_hdr[3], awdl_hdr[4], awdl_hdr[5]);
         }
     }
 }
@@ -395,10 +491,17 @@ esp_err_t awdl_link::netif_transmit(void *h, void *buffer, size_t len)
     esp_err_t err = esp_wifi_80211_tx(WIFI_IF_STA, frame, static_cast<int>(frame_len), true);
     if (err == ESP_OK) {
         uint32_t cnt = self->tx_data_count.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (cnt <= 5 || (cnt % 50) == 0) {
-            ESP_LOGI(TAG, "TX AWDL Data #%u (dst=%02x:%02x:%02x:%02x:%02x:%02x, len=%u)",
+        bool is_uc = (eth[0] & 0x01) == 0;
+        uint8_t next_hdr = (payload_len >= 40 && eth[12] == 0x86 && eth[13] == 0xDD) ? eth[14 + 6] : 0;
+        bool log_uc = (is_uc && (self->uc_tx_log_cnt < 15 || next_hdr == 58));
+        if (log_uc) {
+            ++self->uc_tx_log_cnt;
+        }
+        if (cnt <= 5 || (cnt % 50) == 0 || log_uc) {
+            ESP_LOGI(TAG, "TX AWDL Data #%u (dst=%02x:%02x:%02x:%02x:%02x:%02x, nh=%u, len=%u)",
                      static_cast<unsigned>(cnt),
                      eth[0], eth[1], eth[2], eth[3], eth[4], eth[5],
+                     static_cast<unsigned>(next_hdr),
                      static_cast<unsigned>(payload_len));
         }
     } else {
@@ -477,7 +580,7 @@ void awdl_link::worker_loop()
 void awdl_link::send_psf_action()
 {
     const uint8_t ch = channel.load();
-    uint8_t frame[320];
+    uint8_t frame[384];
     std::memset(frame, 0, sizeof(frame));
     size_t pos = 0;
 
@@ -513,8 +616,30 @@ void awdl_link::send_psf_action()
     put_le32(frame + pos, target_tx);
     pos += 4;
 
-    // TLV 0x04: Synchronization Parameters (len 34)
-    {
+    // TLV 0x04: Synchronization Parameters (mirror peer's exact 73-byte TLV layout when available)
+    if (peer_sync_tlv_len >= 31 && peer_sync_tlv_len <= sizeof(peer_sync_tlv)) {
+        frame[pos++] = 0x04;
+        put_le16(frame + pos, peer_sync_tlv_len);
+        pos += 2;
+        std::memcpy(frame + pos, peer_sync_tlv, peer_sync_tlv_len);
+        frame[pos + 0] = ch;
+        frame[pos + 3] = ch;
+        std::memcpy(frame + pos + 21, master_mac, 6);
+        // If embedded channel sequence is present (len == 73, starts at offset 33),
+        // advertise our social channel in all 16 slots so peer knows we stay on ch
+        if (peer_sync_tlv_len >= 71) {
+            uint8_t *cs = frame + pos + 33;
+            cs[0] = 15;   // 16 slots
+            cs[1] = 0x03; // OPCLASS
+            cs[2] = 0x00;
+            cs[3] = 0x03;
+            put_le16(cs + 4, 0xFFFF);
+            for (int i = 0; i < 16; ++i) {
+                write_opclass_chan(cs + 6 + i * 2, ch);
+            }
+        }
+        pos += peer_sync_tlv_len;
+    } else {
         frame[pos++] = 0x04;
         put_le16(frame + pos, 34);
         pos += 2;
@@ -559,27 +684,35 @@ void awdl_link::send_psf_action()
         pos += 21;
     }
 
-    // TLV 0x17: Election Parameters v2 (len 36) — required by modern iOS/macOS
+    // TLV 0x18: Election Parameters v2 (len 40, matching modern macOS/iOS)
     {
-        frame[pos++] = 0x17;
-        put_le16(frame + pos, 36);
+        uint16_t e2_len = (peer_elec2_tlv_len >= 36 && peer_elec2_tlv_len <= sizeof(peer_elec2_tlv))
+                              ? peer_elec2_tlv_len
+                              : 40;
+        frame[pos++] = 0x18;
+        put_le16(frame + pos, e2_len);
         pos += 2;
         uint8_t *t = frame + pos;
+        if (peer_elec2_tlv_len == e2_len) {
+            std::memcpy(t, peer_elec2_tlv, e2_len);
+        } else {
+            std::memset(t, 0, e2_len);
+        }
         std::memcpy(t + 0, master_mac, 6);
         std::memcpy(t + 6, sync_mac, 6);
         put_le32(t + 12, master_counter);
         put_le32(t + 16, master_distance);
         put_le32(t + 20, master_metric);
         put_le32(t + 24, 60); // self_metric
-        put_le32(t + 28, 0);  // unknown
-        put_le32(t + 32, 0);  // self_counter
-        pos += 36;
+        put_le32(t + 28, 0);
+        put_le32(t + 32, 0);
+        pos += e2_len;
     }
 
-    // TLV 0x12: Channel Sequence (len 38: 6-byte hdr + 16 * 2-byte OPCLASS slots)
+    // TLV 0x12: Channel Sequence (len 41: 6-byte hdr + 16 * 2-byte OPCLASS slots + 3-byte pad)
     {
         frame[pos++] = 0x12;
-        put_le16(frame + pos, 38);
+        put_le16(frame + pos, 41);
         pos += 2;
         uint8_t *t = frame + pos;
         t[0] = 15;
@@ -590,23 +723,45 @@ void awdl_link::send_psf_action()
         for (int i = 0; i < 16; ++i) {
             write_opclass_chan(t + 6 + i * 2, ch);
         }
-        pos += 38;
+        t[38] = 0x00;
+        t[39] = 0x00;
+        t[40] = 0x00;
+        pos += 41;
     }
 
-    // TLV 0x07: Data Path State (len 14)
+    // TLV 0x07: HT Capabilities (len 9: 20 MHz, 1x1 SISO MCS 0..7)
     {
         frame[pos++] = 0x07;
-        put_le16(frame + pos, 14);
+        put_le16(frame + pos, 9);
         pos += 2;
         uint8_t *t = frame + pos;
+        put_le16(t + 0, 0x0000); // unknown
+        put_le16(t + 2, 0x010C); // HT cap: 20MHz only, RX STBC 1 stream (no 40MHz)
+        t[4] = 0x03;             // A-MPDU params
+        t[5] = 0xFF;             // RX MCS bitmask stream 1 (MCS 0..7)
+        t[6] = 0x00;
+        t[7] = 0x00;
+        t[8] = 0x00;
+        pos += 9;
+    }
+
+    // TLV 0x0C: Data Path State (len 15: flags[2] + country[3] + social_channels[2] + awdl_addr[6] + ext_flags[2])
+    {
+        frame[pos++] = 0x0C;
+        put_le16(frame + pos, 15);
+        pos += 2;
+        uint8_t *t = frame + pos;
+        // 0x8F24: awdl_addr(bit2) | dualband(bit5) | country(bit8) | social(bit9) | airplay_solo(bit10) | umi(bit11) | ext_flags(bit15)
         put_le16(t + 0, 0x8F24);
         t[2] = 'C';
         t[3] = 'N';
         t[4] = 0x00;
-        put_le16(t + 5, 0x0001);
+        // social_channels bitmask: bit0=ch6 (0x0001), bit1=ch44 (0x0002), bit2=ch149 (0x0004)
+        uint16_t social_mask = (ch >= 149) ? 0x0004 : 0x0002;
+        put_le16(t + 5, social_mask);
         std::memcpy(t + 7, self_mac, 6);
-        t[13] = 0x00;
-        pos += 14;
+        put_le16(t + 13, 0x0000); // ext_flags
+        pos += 15;
     }
 
     // TLV 0x14: Synchronization Tree (len 12: master_mac + self_mac)
@@ -619,11 +774,11 @@ void awdl_link::send_psf_action()
         pos += 12;
     }
 
-    // TLV 0x11: ARPA (hostname "c5drop")
+    // TLV 0x10: ARPA (hostname "c5drop")
     {
         static constexpr char ARPA_HOST[] = "c5drop";
         constexpr size_t hlen = sizeof(ARPA_HOST) - 1;
-        frame[pos++] = 0x11;
+        frame[pos++] = 0x10;
         put_le16(frame + pos, static_cast<uint16_t>(2 + hlen + 2));
         pos += 2;
         frame[pos++] = 0x03; // flags
@@ -634,13 +789,13 @@ void awdl_link::send_psf_action()
         frame[pos++] = 0x00;
     }
 
-    // TLV 0x10: Version (len 2)
+    // TLV 0x15: Version (len 2)
     {
-        frame[pos++] = 0x10;
+        frame[pos++] = 0x15;
         put_le16(frame + pos, 2);
         pos += 2;
-        frame[pos++] = 0x34;
-        frame[pos++] = 0x01;
+        frame[pos++] = 0x34; // AWDL v3.4
+        frame[pos++] = 0x01; // devclass: macOS
     }
 
     esp_err_t err = esp_wifi_80211_tx(WIFI_IF_STA, frame, static_cast<int>(pos), true);

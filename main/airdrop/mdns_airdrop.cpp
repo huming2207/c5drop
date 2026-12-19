@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <lwip/inet.h>
 #include <lwip/sockets.h>
 
@@ -121,25 +122,22 @@ void mdns_airdrop::run()
     vTaskDelay(pdMS_TO_TICKS(500));
     send_announcement();
 
+    int64_t last_reply_us = 0;
+
     while (true) {
+        srclen = sizeof(src);
         int n = lwip_recvfrom(sock, rx, sizeof(rx), 0, reinterpret_cast<sockaddr *>(&src), &srclen);
         if (n >= 12) {
-            // Check QR bit == 0 (query) and answer if it mentions airdrop or c5drop
+            int64_t now_us = esp_timer_get_time();
             bool is_query = (rx[2] & 0x80) == 0;
-            if (is_query) {
-                // Quick substring scan for "airdrop" or "c5drop" in DNS wire labels
-                bool match = false;
-                for (int i = 12; i + 6 < n; ++i) {
-                    if (std::memcmp(rx + i, "airdrop", 7) == 0 ||
-                        std::memcmp(rx + i, HOST_LABEL, 6) == 0) {
-                        match = true;
-                        break;
-                    }
-                }
-                if (match) {
-                    ESP_LOGI(TAG, "Received mDNS query for AirDrop (%d bytes) -> replying", n);
+            // Reply immediately whenever ANY mDNS packet arrives over AWDL (rate-limited to 250ms).
+            // The peer is guaranteed awake in its 16ms AWDL Availability Window right now.
+            if (is_query || (now_us - last_reply_us) >= 250000) {
+                if ((now_us - last_reply_us) >= 150000) {
+                    last_reply_us = now_us;
+                    ESP_LOGI(TAG, "RX mDNS (%d bytes, %s) -> replying in AW",
+                             n, is_query ? "query" : "resp");
                     send_announcement();
-                    // Also send unicast reply directly to querier
                     esp_ip6_addr_t ip6 = {};
                     if (esp_netif_get_ip6_linklocal(netif, &ip6) == ESP_OK) {
                         uint8_t pkt[512];
